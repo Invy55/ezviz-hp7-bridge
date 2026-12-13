@@ -34,6 +34,12 @@ OUT = sys.stdout.buffer          # raw bytes stdout, records only, nothing else 
 WITH_AUDIO = not os.environ.get("NO_AUDIO")   # same test as bridge.py, empty = audio on
 WINDOW_NS = 10_000_000_000       # every 10 s the anchor may rise again, to follow slow clock drift
 RESYNC_NS = 3_000_000_000        # a timestamp jump or network stall bigger than this = re-anchor from scratch
+JUMP_S = 1.0                     # a device clock step bigger than this is logged, normal steps are one frame
+
+
+def note(msg):
+    # timing diagnostics, stderr ends up in the bridge's log
+    print(f"pull_es: {msg}", file=sys.stderr, flush=True)
 
 
 def emit(kind, pts, payload):
@@ -52,8 +58,9 @@ class ClockMap:
     pts = device time + that smallest delay: it moves exactly like the device clock, so no network
     jitter, and it is never ahead of now."""
 
-    def __init__(self, rate):
+    def __init__(self, rate, label):
         self.rate = rate         # ticks per second, 90000 video, 16000 audio
+        self.label = label       # e.g. "main audio", for the log
         self.ext = None          # device time in ticks since the first frame, unwrapped (the counter wraps)
         self.last_rtp = None     # previous raw counter value, to measure each step
         self.offset = None       # the anchor, smallest delay seen, ns
@@ -69,11 +76,15 @@ class ClockMap:
             d = (rtp - self.last_rtp) & 0xFFFFFFFF
             if d >= 0x80000000:
                 d -= 0x100000000
+            if abs(d) > JUMP_S * self.rate:
+                note(f"{self.label}: device clock jumped {d / self.rate:+.3f}s")
             self.ext += d
         self.last_rtp = rtp
         t = self.ext * 1_000_000_000 // self.rate   # device time in ns
         delay = now - t                             # how long after device time it got here
         if self.offset is None or abs(delay - self.offset) > RESYNC_NS:
+            if self.offset is not None:
+                note(f"{self.label}: re-anchored, delay changed {(delay - self.offset) / 1e9:+.3f}s")
             self.offset = delay                     # first frame, or a big jump, start over
             self.win_min, self.win_end = delay, now + WINDOW_NS
         elif delay < self.offset:
@@ -89,7 +100,7 @@ class ClockMap:
 def main(stream):
     ep = HcNetSdkLanEndpoint(serial=SERIAL, host=HOST)
     dmx = P.VideoDemux()
-    vclk, aclk = ClockMap(90000), ClockMap(16000)
+    vclk, aclk = ClockMap(90000, f"{stream} video"), ClockMap(16000, f"{stream} audio")
     au = bytearray()             # the picture being collected
     au_rtp = None                # its device timestamp
     au_now = 0                   # arrival of its last piece, the time it is stamped with

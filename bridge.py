@@ -85,6 +85,7 @@ def kill_group(p, timeout=5):
 
 # --------------------------------------------------------------------------- forward feeder
 MS = 1_000_000                              # one millisecond in ns, gstreamer times are ns
+DRIFT_NS = 1_000_000_000                    # audio and video further apart than this are logged
 
 
 def is_keyframe(au):
@@ -102,10 +103,12 @@ def is_keyframe(au):
 class Client:
     """One RTSP client's pipeline: its two appsrcs, and turning record timestamps into its own times."""
 
-    def __init__(self, vsrc, asrc):
+    def __init__(self, name, vsrc, asrc):
+        self.name = name                    # the mount, for the log
         self.vsrc, self.asrc = vsrc, asrc   # video and audio appsrc, asrc is None with NO_AUDIO
         self.ref = vsrc          # state + base_time are distributed to every element by the pipeline
         self.last = {b"V": -1, b"A": -1}    # last pts pushed per track
+        self.held = {b"V": False, b"A": False}   # timestamps currently held back, logged once
         self.primed = False                 # got its keyframe replay yet
 
     def running_time(self, abs_ns):
@@ -122,6 +125,13 @@ class Client:
         src = self.vsrc if kind == b"V" else self.asrc
         if src is None:
             return
+        back = self.last[kind] + MS - rt
+        if back > DRIFT_NS and not self.held[kind]:
+            log.warning("[%s] client %s timestamps went back %.3fs, holding them", self.name, kind.decode(), back / 1e9)
+            self.held[kind] = True
+        elif back <= 0 and self.held[kind]:
+            log.info("[%s] client %s timestamps caught up", self.name, kind.decode())
+            self.held[kind] = False
         rt = max(rt, self.last[kind] + MS, 0)        # strictly increasing per stream
         self.last[kind] = rt
         buf = Gst.Buffer.new_wrapped(data)
@@ -150,6 +160,8 @@ class Feeder:
         self.clients = set()
         self.proc = None
         self.gop = []                       # [(abs_pts, au)] since the last keyframe, for fast start
+        self.last = {b"V": None, b"A": None}   # last pts from pull_es.py per track, to spot drift
+        self.drifting = False
         self.idle_since = time.monotonic()
         self.generation = 0                 # bumped per pull_es.py run, records of an old run are ignored
         threading.Thread(target=self._supervise, daemon=True, name=f"sup-{name}").start()
@@ -177,6 +189,8 @@ class Feeder:
         self.generation += 1
         self.idle_since = time.monotonic()      # grace period before the first client attaches
         self.gop = []
+        self.last = {b"V": None, b"A": None}
+        self.drifting = False
         cmd = [PY, os.path.join(HERE, "pull_es.py"), self.stream]
         log.info("[%s] starting pull_es.py %s", self.name, self.stream)
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL,
@@ -243,6 +257,17 @@ class Feeder:
                     c.eos()
 
     def _dispatch(self, kind, pts, data):
+        # log when audio and video from pull_es.py move apart (e.g. audio stopped), and when they are back
+        self.last[kind] = pts
+        v, a = self.last[b"V"], self.last[b"A"]
+        if v is not None and a is not None:
+            gap = a - v
+            if abs(gap) > DRIFT_NS and not self.drifting:
+                log.warning("[%s] audio is %+.3fs from video", self.name, gap / 1e9)
+                self.drifting = True
+            elif abs(gap) <= DRIFT_NS and self.drifting:
+                log.info("[%s] audio back in step with video (%+.3fs)", self.name, gap / 1e9)
+                self.drifting = False
         # remember the pictures since the last keyframe, then send this record to every client
         if kind == b"V":
             if is_keyframe(data):
@@ -406,7 +431,7 @@ class DoorbellFactory(GstRtspServer.RTSPOnvifMediaFactory):
     def _on_media_configure(self, factory, media):
         # a client's pipeline was just built, hook its appsrcs to the feeder and its appsink to TALK
         el = media.get_element()
-        client = Client(el.get_by_name("vsrc"), el.get_by_name("asrc"))
+        client = Client(self.feeder.name, el.get_by_name("vsrc"), el.get_by_name("asrc"))
         sink = el.get_by_name("talk_appsink")
         log.info("[%s] media configured (backchannel: %s)", self.feeder.name, sink is not None)
         if sink is not None:

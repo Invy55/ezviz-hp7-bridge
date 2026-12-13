@@ -1,0 +1,22 @@
+#!/bin/sh
+# The `helper` command inside the container: runs one of the device tools in /app/helpers.
+# No arguments = info. Only get-code talks to the EZVIZ cloud, everything else is LAN only.
+#
+# first setup, before the bridge can start (saves the device code into the container's /data volume):
+#   docker compose run --rm ezviz-bridge helper get-code --account ...
+# with the bridge running:
+#   docker compose exec ezviz-bridge helper info
+#   docker compose exec ezviz-bridge helper show                -> quality show
+#   docker compose exec ezviz-bridge helper quality set main --fps 15
+#   docker compose exec ezviz-bridge helper reboot --yes
+H=/app/helpers
+cmd="${1:-info}"
+[ $# -eq 0 ] || shift   # a bare `shift` with no args is fatal in dash (/bin/sh)
+case "$cmd" in
+    show)      exec python3 "$H/quality.py" show ;;
+    quality)   exec python3 "$H/quality.py" "$@" ;;
+    reboot)    exec python3 "$H/reboot.py" "$@" ;;
+    info)      exec python3 "$H/info.py" "$@" ;;
+    get-code)  exec python3 "$H/get_code.py" "$@" ;;
+    *) echo "usage: helper {show|quality|reboot|info|get-code} [args...]" >&2; exit 2 ;;
+esac

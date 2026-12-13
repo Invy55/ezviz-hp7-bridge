@@ -1,0 +1,15 @@
+# python
+__pycache__/
+*.pyc
+
+# local env and secrets, the device code belongs in the /data volume, not here
+.env
+secrets/
+device_auth_codes.json
+
+# editors
+.vscode/
+.idea/
+
+# left behind by vs code's copilot modernize extension
+.github/modernize/

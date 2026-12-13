@@ -1,0 +1,22 @@
+services:
+  ezviz-bridge:
+    build: .
+    image: ghcr.io/invy55/ezviz-hp7-bridge:latest
+    container_name: ezviz-bridge
+    restart: unless-stopped
+    network_mode: host            # needs the host's route to 192.168.99.0/24
+    environment:
+      DOORBELL_HOST: "192.168.99.151"
+      # LOCAL_IP: "192.168.1.50"   # optional: this machine's IP toward the doorbell, auto-detected if unset
+      RTSP_PORT: "8554"
+      MOUNTS: "doorbell=main,doorbell_sub=sub"
+      BACKCHANNEL_CODEC: "PCMU"   # or PCMA
+      TALK_IDLE_S: "1.5"          # close the doorbell talk session after this much silence
+      FEED_LINGER_S: "10"         # keep pull_es.py running this long after the last viewer leaves
+    volumes:
+      # the container's own storage: device code and serial (saved by helper get-code), quality backups
+      - data:/data
+
+volumes:
+  data:
+    name: ezviz-bridge-data

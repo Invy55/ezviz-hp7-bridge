@@ -125,7 +125,9 @@ def main():
     try:
         try:
             code = client.get_cam_auth_code(serial)   # pylocalapi returns the devAuthCode string itself
-        except EzvizAuthVerificationCode:     # always, ezviz just sent a code
+        except EzvizAuthVerificationCode:     # always, ask ezviz to send the code
+            sent = client.get_2fa_check_code("DEVICE_AUTH_CODE", username=a.account).get("contact") or {}
+            print(f"code sent by {sent.get('type', '?')} to {sent.get('fuzzyContact', '?')}")
             # sender_type 3 = answering a 2FA
             code = client.get_cam_auth_code(serial, msg_auth_code=ask_2fa("Device"), sender_type=3)
     except PyEzvizError as e:

@@ -16,6 +16,7 @@ stops with a clear error if an upstream update renamed or removed them. Should n
 pin to a specific commit of pylocalapi, but better safe than having to deal with that later.
 """
 import dataclasses
+import sys
 # pylocalapi is found via PYTHONPATH, the pinned copy in the image, set by the Dockerfile at build time
 from pylocalapi import local_stream as L
 
@@ -34,6 +35,8 @@ _missing = [n for n in _NEED if not hasattr(L, n)]
 if _missing:
     raise SystemExit(f"ERR: pylocalapi.local_stream lacks expected symbols {_missing} - "
                      "the upstream lib changed; the demux needs re-checking against it. Check README.md for more info.")
+
+TRAILER_PROBE = 20   # video frames looked at before deciding whether this session has trailers
 
 # what the doorbell sends, aac-lc 16 khz mono - sample-rate index 8 = 16000 hz, channel config 1 = mono
 # https://github.com/FFmpeg/FFmpeg/blob/master/libavcodec/mpeg4audio_sample_rates.h
@@ -74,14 +77,25 @@ class VideoDemux:
 
     def __init__(self):
         self.active_fu = None    # the nal being glued back from fragments, none between nals
+        self.seen = 0            # video frames so far
+        self.trailers = 0        # how many of them ended like a trailer
 
     def process(self, frame, hs, out):
         """Append this frame's Annex-B to `out` (cleared by caller). Returns False if it isn't video."""
         # rtp payload type 96 = video - skip anything else
         if not L._idmx_local_frame_is_h264_transport(frame, hs):
             return False
-        # payload after the idmx header, minus a 3-4 byte trailer the device appends on this port
-        body = L._strip_idmx_command_h264_record_trailer(frame[hs:])
+        # payload after the idmx header, minus the 3-4 byte trailer some sessions append
+        # the lib spots it by content alone, so on a session without trailers it cuts real picture
+        # bytes whenever they happen to look like one: trust it only if most frames really end that way
+        raw = frame[hs:]
+        cut = L._strip_idmx_command_h264_record_trailer(raw)
+        self.seen += 1
+        self.trailers += len(cut) != len(raw)
+        if self.seen == TRAILER_PROBE:
+            print(f"pull: video trailers {'on' if self.trailers * 2 > self.seen else 'off'} "
+                  f"({self.trailers} of {self.seen} frames)", file=sys.stderr, flush=True)
+        body = cut if self.seen <= TRAILER_PROBE or self.trailers * 2 > self.seen else raw
         seq = L._idmx_local_frame_sequence_number(frame, hs)   # seq + timestamp let the helper check
         ts = L._idmx_local_frame_rtp_timestamp(frame, hs)      # that fragments of one nal are consecutive
         # a fragment of one big nal, glued into active_fu and written out on the last piece

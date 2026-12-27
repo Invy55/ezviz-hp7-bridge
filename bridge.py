@@ -21,8 +21,9 @@ forward, doorbell to client:
 backchannel, client to doorbell speaker:
   RTP PCMU (G.711, 8 kHz phone audio) is decoded and resampled to 16 kHz, then fed to talk_sink.py,
   which plays it through the doorbell. The doorbell talk session is opened on the first audio and
-  closed after TALK_IDLE_S of silence, on TEARDOWN or on disconnect, so an idle viewer (or Frigate's
-  always-on recording) never holds the doorbell's audio channel. One talker at a time.
+  closed when no talk-back audio arrives for TALK_IDLE_S, on TEARDOWN or on disconnect, so an idle
+  viewer (or Frigate's always-on recording) never holds the doorbell's audio channel. A client that
+  keeps sending, even silence, keeps the speaker. One talker at a time.
 
 pull_es.py and talk_sink.py are started on demand as child processes. They inherit this environment
 and read the device code themselves.
@@ -165,6 +166,10 @@ class Feeder:
         self.drifting = False
         self.idle_since = time.monotonic()
         self.last_video = time.monotonic()  # when pull_es.py last sent a picture, to spot a stuck feed
+        self.started = time.monotonic()     # when the current pull_es.py was started
+        self.audio_warned = False           # "video but no audio" logged for this run
+        self.backoff = 2.0                  # wait before the next restart, doubles per failure
+        self.retry_at = 0.0                 # no restart before this, after a failure
         self.generation = 0                 # bumped per pull_es.py run, records of an old run are ignored
         threading.Thread(target=self._supervise, daemon=True, name=f"sup-{name}").start()
 
@@ -188,9 +193,13 @@ class Feeder:
     def _ensure_running(self):
         if self.proc is not None and self.proc.poll() is None:
             return
+        if time.monotonic() < self.retry_at:
+            return                              # restart pending, the supervisor starts it on time
         self.generation += 1
         self.idle_since = time.monotonic()      # grace period before the first client attaches
         self.last_video = time.monotonic()      # login and first keyframe count against FEED_STALL_S
+        self.started = time.monotonic()
+        self.audio_warned = False
         self.gop = []
         self.last = {b"V": None, b"A": None}
         self.drifting = False
@@ -207,8 +216,13 @@ class Feeder:
         if p is not None and p.poll() is None:
             kill_group(p)
 
+    def _retry_later(self, why):
+        # called with the lock held: no restart for self.backoff, then wait twice as long next time
+        log.warning("[%s] %s, next start in %.0fs", self.name, why, self.backoff)
+        self.retry_at = time.monotonic() + self.backoff
+        self.backoff = min(self.backoff * 2, 30.0)
+
     def _supervise(self):
-        backoff = 2.0
         while True:
             time.sleep(1.0)
             with self.lock:
@@ -219,22 +233,15 @@ class Feeder:
                         p, self.proc = self.proc, None
                         threading.Thread(target=kill_group, args=(p,), daemon=True).start()
                     continue
-                # pull_es.py can stay connected and keep running without sending pictures, it never
-                # ends by itself then, and new clients wait forever for the first keyframe
+                # a pull_es.py can keep running with no pictures, then new clients wait forever
                 if alive and time.monotonic() - self.last_video > FEED_STALL_S:
-                    log.warning("[%s] no video for %.0fs, restarting feed", self.name, FEED_STALL_S)
                     p, self.proc = self.proc, None
                     threading.Thread(target=kill_group, args=(p,), daemon=True).start()
-                    alive = False
-                if alive:
-                    backoff = 2.0
-                    continue
-            log.warning("[%s] feed not running while clients attached; (re)start in %.0fs",
-                        self.name, backoff)
-            time.sleep(backoff)
-            backoff = min(backoff * 2, 30.0)
-            with self.lock:
-                if self.clients:
+                    self._retry_later(f"no video for {FEED_STALL_S:.0f}s")
+                elif alive:
+                    if self.gop and time.monotonic() - self.started > FEED_STALL_S:
+                        self.backoff = 2.0      # pictures for a while, the doorbell works again
+                elif time.monotonic() >= self.retry_at:
                     self._ensure_running()
 
     def _read(self, proc, gen):
@@ -265,6 +272,8 @@ class Feeder:
                 # clients reconnect cleanly (go2rtc / Frigate do this automatically)
                 for c in list(self.clients):
                     c.eos()
+                if self.proc is proc:
+                    self._retry_later(f"pull_es.py ended rc={rc}")   # ended by itself, not stopped by us
 
     def _dispatch(self, kind, pts, data):
         # log when audio and video from pull_es.py move apart (e.g. audio stopped), and when they are back
@@ -281,6 +290,12 @@ class Feeder:
         # remember the pictures since the last keyframe, then send this record to every client
         if kind == b"V":
             self.last_video = time.monotonic()
+            # gstreamer answers a new client only once every track has data, so no audio = no new clients
+            if (not NO_AUDIO and self.last[b"A"] is None and not self.audio_warned
+                    and self.last_video - self.started > FEED_STALL_S):
+                log.warning("[%s] video but no audio for %.0fs, new clients can't connect until audio "
+                            "arrives, set NO_AUDIO=1 if the doorbell sends none", self.name, FEED_STALL_S)
+                self.audio_warned = True
             if is_keyframe(data):
                 self.gop = [(pts, data)]
             elif self.gop:
@@ -317,7 +332,7 @@ class Talk:
         self.lock = threading.Lock()
         self.proc = None         # the running talk_sink.py, None when nobody talks
         self.q = None            # audio chunks waiting for the writer thread
-        self.owner = None        # the client (its media) that owns the speaker
+        self.owner = None        # the client that owns the speaker
         self.last = 0.0          # when its last audio arrived, for the idle watchdog
         self.bytes = 0           # audio sent this session, 32000 bytes = 1 s
         self.retry_at = 0.0      # no new talk_sink.py before this, after a failure
@@ -353,8 +368,10 @@ class Talk:
                 if self.proc is proc:
                     self._close("talk_sink pipe closed", failed=True)
         finally:
-            try: proc.stdin.close()
-            except OSError: pass
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
 
     def release(self, owner, why):
         with self.lock:
@@ -444,19 +461,27 @@ class DoorbellFactory(GstRtspServer.RTSPOnvifMediaFactory):
         el = media.get_element()
         client = Client(self.feeder.name, el.get_by_name("vsrc"), el.get_by_name("asrc"))
         sink = el.get_by_name("talk_appsink")
-        log.info("[%s] media configured (backchannel: %s)", self.feeder.name, sink is not None)
-        if sink is not None:
-            sink.connect("new-sample", self._on_talk_sample, media)
+        talk = sink is not None
+        log.info("[%s] media configured (backchannel: %s)", self.feeder.name, talk)
+        # rtp timestamps start random per track and client, go2rtc keeps them across reconnects: share one clock
+        now = time.monotonic_ns()
+        for name, rate in (("pay0", 90000), ("pay1", 16000)):
+            pay = el.get_by_name(name)
+            if pay is not None:
+                pay.set_property("timestamp-offset", (now * rate // 1_000_000_000) & 0xFFFFFFFF)
+        if talk:
+            # the handler gets the client, not media: media owns the sink, that would be a cycle never freed
+            sink.connect("new-sample", self._on_talk_sample, client)
         self.feeder.add(client)
 
         def unprepared(m):
             self.feeder.remove(client)
-            if sink is not None:
-                TALK.release(m, "backchannel closed")
+            if talk:
+                TALK.release(client, "backchannel closed")
         media.connect("unprepared", unprepared)
 
     @staticmethod
-    def _on_talk_sample(sink, media):
+    def _on_talk_sample(sink, owner):
         # one chunk of decoded backchannel audio, copied out of gstreamer and passed to TALK
         sample = sink.emit("pull-sample")
         if sample is not None:
@@ -464,7 +489,7 @@ class DoorbellFactory(GstRtspServer.RTSPOnvifMediaFactory):
             ok, info = buf.map(Gst.MapFlags.READ)
             if ok:
                 try:
-                    TALK.feed(media, bytes(info.data))
+                    TALK.feed(owner, bytes(info.data))
                 finally:
                     buf.unmap(info)
         return Gst.FlowReturn.OK
@@ -511,6 +536,8 @@ def main():
         log.info("mount rtsp://<host>:%s/%s  (stream %s, backchannel %s/8000)", RTSP_PORT, name,
                  stream, BC_CODEC)
     server.connect("client-connected", on_client_connected)
+    # drop sessions whose client vanished without teardown (e.g. a udp viewer that went to sleep)
+    GLib.timeout_add_seconds(10, lambda: server.get_session_pool().cleanup() >= 0)
     if server.attach(None) == 0:
         raise SystemExit(f"ERR: Cannot bind RTSP port {RTSP_PORT}, is something else on it? Check README.md for more info.")
     loop = GLib.MainLoop()

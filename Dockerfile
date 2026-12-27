@@ -48,8 +48,10 @@ RUN chmod +x /app/helpers/helper && ln -s /app/helpers/helper /usr/local/bin/hel
 ENV PYTHONPATH=/app/lib:/app \
     PYTHONUNBUFFERED=1
 WORKDIR /app
+# fail the build if the pinned pylocalapi lacks what pull.py needs
+RUN python3 -c "import pull"
 EXPOSE 8554
-# /data: device code, get-code's session cache and quality backups, mount a volume here to keep them
+# /data: device code and quality backups, mount a volume here to keep them
 VOLUME /data
 # bridge by default, or any command instead: docker compose run --rm ezviz-bridge helper get-code ...
 ENTRYPOINT ["/usr/bin/tini", "--"]

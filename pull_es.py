@@ -70,6 +70,7 @@ class ClockMap:
 
     def pts(self, rtp, now):
         # unwrap the 32-bit counter, each step read as signed so a wrap or a small step back stays small
+        back = False             # the device clock stepped back more than JUMP_S
         if self.last_rtp is None:
             self.ext = 0
         else:
@@ -78,14 +79,15 @@ class ClockMap:
                 d -= 0x100000000
             if abs(d) > JUMP_S * self.rate:
                 note(f"{self.label}: device clock jumped {d / self.rate:+.3f}s")
+                back = d < 0
             self.ext += d
         self.last_rtp = rtp
         t = self.ext * 1_000_000_000 // self.rate   # device time in ns
         delay = now - t                             # how long after device time it got here
-        if self.offset is None or abs(delay - self.offset) > RESYNC_NS:
+        if self.offset is None or back or abs(delay - self.offset) > RESYNC_NS:
             if self.offset is not None:
                 note(f"{self.label}: re-anchored, delay changed {(delay - self.offset) / 1e9:+.3f}s")
-            self.offset = delay                     # first frame, or a big jump, start over
+            self.offset = delay                     # first frame, a step back or a big jump, start over
             self.win_min, self.win_end = delay, now + WINDOW_NS
         elif delay < self.offset:
             self.offset = delay                     # fastest so far, lower the anchor now

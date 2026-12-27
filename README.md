@@ -142,6 +142,9 @@ A quick check from any machine with ffmpeg:
 $ ffprobe -rtsp_transport tcp rtsp://<HOST>:8554/doorbell
 ```
 
+> [!WARNING]
+> The streams have no password: anyone who can reach this port can watch the doorbell and talk through its speaker. Keep the port inside your home network and don't forward it to the internet.
+
 > [!IMPORTANT]
 > Frigate's own go2rtc also listens on **8554**. If the bridge runs on the same machine as Frigate, set `RTSP_PORT` to something else (e.g. `8564`) in `docker-compose.yml` and use that port everywhere below.
 
@@ -205,7 +208,7 @@ Everything is set through environment variables in `docker-compose.yml`. The def
 | `RTSP_PORT` | `8554` | Port the RTSP streams are served on |
 | `MOUNTS` | `doorbell=main,doorbell_sub=sub` | Stream names and which doorbell stream each one serves (`main` or `sub`) |
 | `BACKCHANNEL_CODEC` | `PCMU` | Talk-back audio format offered to viewers: `PCMU` or `PCMA` |
-| `TALK_IDLE_S` | `1.5` | Seconds of silence before the doorbell speaker is released |
+| `TALK_IDLE_S` | `1.5` | Seconds without talk-back audio before the doorbell speaker is released |
 | `FEED_LINGER_S` | `10` | Seconds the doorbell keeps streaming after the last viewer leaves |
 | `NO_AUDIO` | off | Set to anything to leave the doorbell's audio out of the streams |
 | `LOG_LEVEL` | `INFO` | `DEBUG` for more detail |
@@ -271,7 +274,7 @@ doorbell :8000 ──pull_es.py──► H.264 + AAC pieces, each with a timesta
                          rtsp://<HOST>:8554/doorbell   ◄── go2rtc / Frigate
                                    ▲
        talk-back (PCMU, 8 kHz) ──► decode ─► 16 kHz PCM
-                                   │  first sound opens the doorbell speaker, 1.5 s of silence closes it
+                                   │  first audio opens the doorbell speaker, 1.5 s without audio closes it
                                    ▼
                      talk_sink.py (encode to AAC) ──► doorbell speaker
 ```
@@ -279,8 +282,8 @@ doorbell :8000 ──pull_es.py──► H.264 + AAC pieces, each with a timesta
 - **On demand** — the doorbell starts streaming with the first viewer and stops `FEED_LINGER_S` after the last one leaves. All viewers of a stream share one doorbell session.
 - **Fast start** — the bridge keeps the pictures since the last full frame and replays them to each new viewer, so the picture shows up right away. On the main stream a full frame comes every 4 s.
 - **Timestamps** — taken from the doorbell's own clocks instead of from when packets arrive, which jitters with the network. That keeps video and audio in sync. There's no ffmpeg in the video path.
-- **Talk-back** — the doorbell speaker is only claimed while someone actually sends sound, and released after `TALK_IDLE_S` of silence or when they disconnect. So a viewer who never talks, like Frigate's always-on recording, never blocks it. One person talks at a time: whoever starts first keeps the speaker until they go quiet.
-- **Connection drops** — if the doorbell connection breaks, viewers get a clean end of stream and the bridge reconnects to the doorbell with a growing delay between tries. go2rtc and Frigate reconnect by themselves.
+- **Talk-back** — the doorbell speaker is only claimed while a viewer sends talk-back audio, and released when none has arrived for `TALK_IDLE_S`, or when they disconnect. So a viewer who never talks, like Frigate's always-on recording, never blocks it. One person talks at a time: whoever starts first keeps the speaker until their audio stops. A microphone left open keeps it too, even when it only picks up silence.
+- **Connection drops** — if the doorbell connection breaks, or stays open but sends no video for 20 s, viewers get a clean end of stream and the bridge reconnects to the doorbell, waiting 2 s, then 4, 8, up to 30 s between failed tries. go2rtc and Frigate reconnect by themselves.
 
 <details>
 <summary>Files in this repo</summary>
@@ -320,7 +323,7 @@ The doorbell's protocol is handled by two open-source Python libraries. They're 
 | `pyezvizapi` | [RenierM26/pyEzvizApi](https://github.com/RenierM26/pyEzvizApi) | `2f599e4` | Apache-2.0 |
 | `pylocalapi` | [Bobsilvio/ezviz_hp7](https://github.com/Bobsilvio/ezviz_hp7) (`custom_components/ezviz_hp7/pylocalapi`) | `d14de4b` | MIT |
 
-To use a different commit, change `PYEZVIZ_SHA` or `PYLOCAL_SHA` in the Dockerfile and [build the image yourself](#getting_started). `pull.py` relies on a few internal functions of `pylocalapi`, and checks at startup that they still exist, so an incompatible update stops with a clear error instead of a silently dead stream.
+To use a different commit, change `PYEZVIZ_SHA` or `PYLOCAL_SHA` in the Dockerfile and [build the image yourself](#getting_started). `pull.py` relies on a few internal functions of `pylocalapi`, and the build checks that they still exist, so an incompatible commit stops the build with a clear error instead of giving a silently dead stream.
 
 Huge thanks to both authors, this project wouldn't exist without their work.
 
@@ -336,7 +339,7 @@ Got an `ERR:` message? Look it up below, they're grouped by where they come from
 |---|---|
 | `No LOCAL_IP set and no route to <host>` | The machine has no route to the doorbell. Add it as in [Reaching the doorbell](#getting_started), or set `LOCAL_IP` |
 | `Cannot bind RTSP port <port>, is something else on it?` | Another program uses that port, often Frigate's go2rtc on 8554. Set `RTSP_PORT` to a free one |
-| `Can't read from the doorbell (<error>)` | `helper info` couldn't reach the doorbell or log in. Check the route and the device code. A `login failed` in the message means the code is wrong |
+| `Can't read from the doorbell (<error>)` | `helper info`, `helper quality` or `helper reboot` couldn't reach the doorbell or log in. Check the route and the device code. A `login failed` in the message means the code is wrong |
 | `Reboot not sent (<error>)` | Same as above: the reboot never reached the doorbell, nothing happened |
 
 ### 🔑 Device code and serial
@@ -405,6 +408,7 @@ Got an `ERR:` message? Look it up below, they're grouped by where they come from
 - **H.264 only** — keep both doorbell streams on H.264 (it's the factory setting). `helper quality` won't switch them to H.265.
 - **Harmless log line** — for viewers that don't ask for talk-back, GStreamer logs `rtsponvifmedia ... onvif-backchannel bin not found`. Nothing is wrong.
 - **Night frame rate** — in low light the doorbell lowers its own frame rate on the main stream, around 10 fps at night instead of 15 by day. That's the camera, not the bridge.
+- **Doorbell audio off** — a viewer can only connect once both video and audio arrive. If the doorbell sends no audio, the log says `video but no audio for 20s` and new viewers can't connect: set `NO_AUDIO=1`.
 - **Lip sync** — within normal network jitter. The 4K full frames take a while to arrive, but that doesn't shift the timestamps.
 
 ---

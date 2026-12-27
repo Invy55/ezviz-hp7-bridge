@@ -197,7 +197,10 @@ def main():
     a = ap.parse_args()
 
     cli = client()
-    raw = read_raw(cli)
+    try:
+        raw = read_raw(cli)
+    except Exception as e:
+        sys.exit(f"ERR: Can't read from the doorbell ({type(e).__name__}: {e}). Check README.md for more info.")
     if a.cmd == "show":
         show(raw)
     elif a.cmd == "set":

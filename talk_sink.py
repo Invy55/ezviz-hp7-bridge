@@ -64,7 +64,7 @@ try:
                 # channel 1 = the doorbell speaker, 5 s limit per network step, 1 h hard cap per session
                 talk = stack.enter_context(cli.open_talk(voice_channel=1, timeout=5.0, duration_seconds=3600))
                 print("talk session opened (mic active)", file=sys.stderr)
-            talk.send_audio(frame)            # paces itself to real time, 64 ms per frame
+            talk.send_audio(frame)            # not paced, frames go out as fast as the client's audio arrives
             sent += 1
 finally:
     enc.kill()                                # no-op if ffmpeg already exited

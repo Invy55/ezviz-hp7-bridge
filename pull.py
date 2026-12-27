@@ -85,9 +85,7 @@ class VideoDemux:
         # rtp payload type 96 = video - skip anything else
         if not L._idmx_local_frame_is_h264_transport(frame, hs):
             return False
-        # payload after the idmx header, minus the 3-4 byte trailer some sessions append
-        # the lib spots it by content alone, so on a session without trailers it cuts real picture
-        # bytes whenever they happen to look like one: trust it only if most frames really end that way
+        # the lib cuts a 3-4 byte trailer by content alone, trust it only if most frames really have one
         raw = frame[hs:]
         cut = L._strip_idmx_command_h264_record_trailer(raw)
         self.seen += 1

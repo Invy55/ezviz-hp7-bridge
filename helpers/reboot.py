@@ -27,7 +27,10 @@ ap.add_argument("--yes", action="store_true", help="really reboot, without it th
 a = ap.parse_args()
 
 cli = client()
-cli.compression_config(1)        # cheap read: proves the device is reachable and the code is right
+try:
+    cli.compression_config(1)    # cheap read: proves the device is reachable and the code is right
+except Exception as e:
+    sys.exit(f"ERR: Can't read from the doorbell ({type(e).__name__}: {e}). Check README.md for more info.")
 print(f"reachable, logged in ({SERIAL} @ {HOST}).")
 if not a.yes:
     print(f"DRY RUN - not rebooting. Re-run with --yes to send the reboot (command {REBOOT_CMD:#x}).")

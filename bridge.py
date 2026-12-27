@@ -65,6 +65,7 @@ BC_CODEC = os.environ.get("BACKCHANNEL_CODEC", "PCMU").upper()
 TALK_IDLE_S = float(os.environ.get("TALK_IDLE_S", "1.5"))
 TALK_RETRY_S = 2.0          # don't respawn a failed talk_sink.py (device unreachable) sooner than this
 FEED_LINGER_S = float(os.environ.get("FEED_LINGER_S", "10"))
+FEED_STALL_S = 20.0         # a running pull_es.py with no picture for this long is restarted
 NO_AUDIO = bool(os.environ.get("NO_AUDIO"))
 BACKCHANNEL_REQ = "www.onvif.org/ver20/backchannel"
 
@@ -152,7 +153,7 @@ class Feeder:
     client pipeline's appsrcs. A new client is fast-started from the cached current GOP.
 
     Started on the first client, stopped FEED_LINGER_S after the last one leaves, restarted with
-    backoff if pull_es.py dies while clients are attached."""
+    backoff if pull_es.py dies or sends no picture for FEED_STALL_S while clients are attached."""
 
     def __init__(self, name, stream):
         self.name, self.stream = name, stream
@@ -163,6 +164,7 @@ class Feeder:
         self.last = {b"V": None, b"A": None}   # last pts from pull_es.py per track, to spot drift
         self.drifting = False
         self.idle_since = time.monotonic()
+        self.last_video = time.monotonic()  # when pull_es.py last sent a picture, to spot a stuck feed
         self.generation = 0                 # bumped per pull_es.py run, records of an old run are ignored
         threading.Thread(target=self._supervise, daemon=True, name=f"sup-{name}").start()
 
@@ -188,6 +190,7 @@ class Feeder:
             return
         self.generation += 1
         self.idle_since = time.monotonic()      # grace period before the first client attaches
+        self.last_video = time.monotonic()      # login and first keyframe count against FEED_STALL_S
         self.gop = []
         self.last = {b"V": None, b"A": None}
         self.drifting = False
@@ -216,6 +219,13 @@ class Feeder:
                         p, self.proc = self.proc, None
                         threading.Thread(target=kill_group, args=(p,), daemon=True).start()
                     continue
+                # pull_es.py can stay connected and keep running without sending pictures, it never
+                # ends by itself then, and new clients wait forever for the first keyframe
+                if alive and time.monotonic() - self.last_video > FEED_STALL_S:
+                    log.warning("[%s] no video for %.0fs, restarting feed", self.name, FEED_STALL_S)
+                    p, self.proc = self.proc, None
+                    threading.Thread(target=kill_group, args=(p,), daemon=True).start()
+                    alive = False
                 if alive:
                     backoff = 2.0
                     continue
@@ -270,6 +280,7 @@ class Feeder:
                 self.drifting = False
         # remember the pictures since the last keyframe, then send this record to every client
         if kind == b"V":
+            self.last_video = time.monotonic()
             if is_keyframe(data):
                 self.gop = [(pts, data)]
             elif self.gop:
